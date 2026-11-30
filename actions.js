@@ -213,17 +213,110 @@ function createActions(runtime, options = {}) {
   }
 
   /**
-   * The host refusing to deliver into a session whose mode is not `agent`.
+   * The host refusing a session message because a mode is not `agent`.
    *
-   * The check lives in the desktop host core, not in this plugin: a plan-mode
-   * session created by `session/create` answers
-   * `PERMISSION_DENIED: session communication requires Agent mode` on every
-   * `session/collaboration/send`, whoever the sender is. Detecting it lets the
-   * error name the actual cause instead of a generic delivery failure.
+   * The check lives in the desktop host core, not in this plugin, and it runs
+   * for the *sending* session before the *receiving* one: either side being
+   * anything other than the literal `agent` answers
+   * `PERMISSION_DENIED: session communication requires Agent mode`. Those two
+   * refusals are indistinguishable from the message alone, so detecting it is
+   * only half the job — `modeDeniedError` below names the side.
    */
   function isModeDenied(error) {
     const message = String(error?.message || error || "");
     return /requires Agent mode/i.test(message) || /session communication requires Agent mode/i.test(message);
+  }
+
+  /**
+   * The mode of each named session, read from the host's own session directory.
+   *
+   * Only the failure path asks: the refusal is identical whoever caused it and
+   * the caller's own mode is not part of the tool context, so `session/list` is
+   * the only authority on it. Every miss — an older host without the operation,
+   * a refused read, a row that carries no mode — is simply absent from the map,
+   * so the diagnosis names both sides instead of guessing, and a diagnosis can
+   * never turn one host refusal into two errors.
+   */
+  async function readSessionModes(ids, ctx) {
+    const modes = new Map();
+    const wanted = new Set(ids.filter((id) => typeof id === "string" && id.trim()));
+    if (!wanted.size) return modes;
+    let rows;
+    try {
+      const listing = await runtime.invokeOperation(SESSION_LIST, [], { signal: ctx?.signal });
+      rows = Array.isArray(listing?.sessions) ? listing.sessions : Array.isArray(listing) ? listing : [];
+    } catch {
+      return modes;
+    }
+    for (const row of rows) {
+      const id = row && typeof row.id === "string" ? row.id.trim() : "";
+      if (!id || !wanted.has(id)) continue;
+      if (typeof row.mode === "string" && row.mode) modes.set(id, row.mode);
+    }
+    return modes;
+  }
+
+  /**
+   * The host's mode refusal, decoded into an error the caller can act on.
+   *
+   * The host checks the sending session's `mode` first and the receiving one's
+   * second, and answers the same `PERMISSION_DENIED: session communication
+   * requires Agent mode` for both, so the message alone cannot say which
+   * session has to be fixed. Both modes are therefore read from the session
+   * directory here — and the gate is the refusal itself, never
+   * `boundMode.applied`: a worker created with no mode at all is still refused
+   * when the *sending* session is not in agent mode, and that case deserves the
+   * same actionable error instead of a bare PERMISSION_DENIED.
+   *
+   * Returns `undefined` for every other failure, so the caller rethrows the
+   * host's own error untouched.
+   */
+  async function modeDeniedError(error, sides, ctx) {
+    if (!isModeDenied(error)) return undefined;
+    const senderSessionId = sides.senderSessionId;
+    const targetSessionId = sides.targetSessionId;
+    const modes = await readSessionModes([senderSessionId, targetSessionId], ctx);
+    const senderMode = modes.get(senderSessionId) || sides.senderMode || null;
+    const targetMode = modes.get(targetSessionId) || sides.targetMode || null;
+    const senderBad = typeof senderMode === "string" && senderMode !== ORCHESTRATOR_MODE;
+    const targetBad = typeof targetMode === "string" && targetMode !== ORCHESTRATOR_MODE;
+    // The host checks the sender first, so a non-agent sender is the cause even
+    // when the target is in a custom mode as well.
+    const cause = senderBad ? "MODE_NOT_AGENT_SENDER" : targetBad ? "MODE_NOT_AGENT" : "MODE_NOT_AGENT_UNKNOWN";
+    const senderLabel = senderSessionId ? `the sending session ${senderSessionId}` : "the sending session";
+    const targetLabel = targetSessionId
+      ? `the target session ${targetSessionId}` : "the session the host just created";
+    const switchBack = 'Switch that session back to the built-in "agent" mode, then retry; nothing was delivered';
+    let advice;
+    if (senderBad) {
+      advice = `${senderLabel} cannot deliver a message: its mode is "${senderMode}", not the built-in "agent" mode, so the host refuses every message it sends. ${switchBack}. A session cannot change its own mode, so the person running it has to switch it, or the work has to be delegated from an agent-mode session.`;
+    } else if (targetBad) {
+      advice = `${targetLabel} cannot receive a message: its mode is "${targetMode}", not the built-in "agent" mode, so the host refuses every message sent to it. ${switchBack}.`;
+    } else {
+      advice = `The host reports a non-agent session but not which side: ${senderLabel}${senderMode ? ` (mode "${senderMode}")` : ""} and ${targetLabel}${targetMode ? ` (mode "${targetMode}")` : ""} both have to be in the built-in "agent" mode. Switch whichever one is in a custom mode back to agent, then retry; nothing was delivered.`;
+    }
+    advice = advice.charAt(0).toUpperCase() + advice.slice(1);
+    const notes = [];
+    if (senderBad && targetBad) {
+      notes.push(`${targetLabel} is in mode "${targetMode}" as well, so it has to be switched to agent too.`);
+    }
+    if (targetBad && sides.action === "spawnIn") {
+      notes.push('Retrying this dispatch with workerMode:"agent" (or without workerMode) creates the worker in agent mode instead.');
+    }
+    const hostMessage = String(error?.message || error).slice(0, 200);
+    return taskError(
+      "DELIVERY_FAILED",
+      `${sides.preamble}: ${hostMessage}. ${advice}${notes.length ? ` ${notes.join(" ")}` : ""}`,
+      {
+        ...(sides.details || {}),
+        cause,
+        senderSessionId: senderSessionId || null,
+        senderMode,
+        targetSessionId: targetSessionId || null,
+        targetMode,
+        hostCode: error?.code || "UNKNOWN",
+      },
+    );
   }
 
   /**
@@ -263,13 +356,27 @@ function createActions(runtime, options = {}) {
     const options = deliveryOptions(args);
     await runtime.ensureOperation(PREFIX + "spawn", { signal: ctx.signal });
     const selected = selectModel(await runtime.models({ signal: ctx.signal }), args.model);
-    const receipt = validateDelivery(await runtime.call("spawn", {
-      task,
-      ...(title ? { title } : {}),
-      modelKey: selected.model.key,
-      ...options,
-      notifyOnCompletion: options.notifyOnCompletion ?? DEFAULT_NOTIFY_ON_COMPLETION,
-    }, { signal: ctx.signal, read: false }));
+    let spawned;
+    try {
+      spawned = await runtime.call("spawn", {
+        task,
+        ...(title ? { title } : {}),
+        modelKey: selected.model.key,
+        ...options,
+        notifyOnCompletion: options.notifyOnCompletion ?? DEFAULT_NOTIFY_ON_COMPLETION,
+      }, { signal: ctx.signal, read: false });
+    } catch (error) {
+      if (error?.code === "ABORTED") throw error;
+      // `session/collaboration/spawn` takes no mode, so only the sender can be
+      // named here; a refusal is still a mode refusal and must not surface bare.
+      const denied = await modeDeniedError(error, {
+        action: "spawn",
+        senderSessionId: owner,
+        preamble: "The worker could not be spawned and no task was delivered",
+      }, ctx);
+      throw denied || error;
+    }
+    const receipt = validateDelivery(spawned);
     const warning = await runtime.remember(receipt.sessionId, owner, title || task.slice(0, 80), {
       status: receipt.status,
       lastActivityAt: new Date().toISOString(),
@@ -347,22 +454,34 @@ function createActions(runtime, options = {}) {
       }, { signal: ctx.signal, read: false }));
     } catch (error) {
       if (error?.code === "ABORTED") throw error;
+      // The gate is the refusal itself, never `boundMode.applied`: the *sending*
+      // session can be the non-agent one even when this worker was created with
+      // no mode at all, and that refusal deserves the same actionable error.
+      const denied = await modeDeniedError(error, {
+        action: "spawnIn",
+        senderSessionId: owner,
+        targetSessionId: sessionId,
+        targetMode: boundMode?.applied || null,
+        preamble: `Session ${sessionId} was created but the task could not be delivered`,
+        details: { sessionId, projectPath: project },
+      }, ctx);
       // The session exists but got no task: leave a row that says so instead of
-      // a worker stuck on "queued" forever.
+      // a worker stuck on "queued" forever. The row carries the same advice the
+      // caller gets, because the Workers view is where a person reads it.
       try {
         await store.update(sessionId, {
           status: "failed",
           lastActivityAt: new Date().toISOString(),
-          lastResult: `投递失败：${String(error?.message || error).slice(0, 300)}`,
+          lastResult: `投递失败：${String(denied?.message || error?.message || error).slice(0, 300)}`,
         });
       } catch {
         // A history write failure must not mask the delivery error.
       }
-      const denied = boundMode?.applied ? isModeDenied(error) : false;
+      if (denied) throw denied;
       throw taskError(
         "DELIVERY_FAILED",
-        `Session ${sessionId} was created but the task could not be delivered: ${String(error?.message || error).slice(0, 300)}${denied ? ` (the host refuses session messages to a session whose mode is "${boundMode.applied}"; retry with workerMode:"agent")` : ""}`,
-        { sessionId, projectPath: project, cause: denied ? "MODE_NOT_AGENT" : error?.code || "UNKNOWN" },
+        `Session ${sessionId} was created but the task could not be delivered: ${String(error?.message || error).slice(0, 300)}`,
+        { sessionId, projectPath: project, cause: error?.code || "UNKNOWN" },
       );
     }
     if (receipt.sessionId !== sessionId) throw taskError("INTERNAL", "Host returned a delivery for a different session");
@@ -559,11 +678,26 @@ function createActions(runtime, options = {}) {
       attempts = attempt;
       // 2. Deliver first. The message gets its own row and its own key, so it can
       // never share an identity with the turn that is about to be interrupted.
-      receipt = validateDelivery(await runtime.call("send", {
-        sessionId, content, ...(args.kind ? { kind: args.kind } : {}),
-        notifyOnCompletion: callback,
-        idempotencyKey: attemptKey(baseKey, attempt),
-      }, { signal: ctx.signal, read: false }));
+      try {
+        receipt = validateDelivery(await runtime.call("send", {
+          sessionId, content, ...(args.kind ? { kind: args.kind } : {}),
+          notifyOnCompletion: callback,
+          idempotencyKey: attemptKey(baseKey, attempt),
+        }, { signal: ctx.signal, read: false }));
+      } catch (error) {
+        if (error?.code === "ABORTED") throw error;
+        // A mode refusal is decided before anything is queued, so nothing was
+        // delivered and no turn was interrupted: name the side that has to be
+        // fixed instead of passing the bare PERMISSION_DENIED through.
+        const denied = await modeDeniedError(error, {
+          action: "send",
+          senderSessionId: owner,
+          targetSessionId: sessionId,
+          preamble: `The message was not delivered to session ${sessionId}`,
+          details: { sessionId, kind: args.kind || null },
+        }, ctx);
+        throw denied || error;
+      }
       if (receipt.sessionId !== sessionId) throw taskError("INTERNAL", "Host returned a delivery for a different session");
       messageId = receipt.messageId;
       // 3. Then interrupt the old turn only, and only once.
@@ -768,13 +902,28 @@ function createActions(runtime, options = {}) {
       };
     }
     const entry = store.get(workerSessionId);
-    const receipt = validateDelivery(await runtime.call("send", {
-      sessionId: target,
-      content: noticeContent({ kind, body, workerSessionId, title: entry?.title }),
-      kind: "message",
-      notifyOnCompletion: false,
-      idempotencyKey: `notice-${randomUUID()}`,
-    }, { signal: ctx.signal, read: false }));
+    let receipt;
+    try {
+      receipt = validateDelivery(await runtime.call("send", {
+        sessionId: target,
+        content: noticeContent({ kind, body, workerSessionId, title: entry?.title }),
+        kind: "message",
+        notifyOnCompletion: false,
+        idempotencyKey: `notice-${randomUUID()}`,
+      }, { signal: ctx.signal, read: false }));
+    } catch (error) {
+      if (error?.code === "ABORTED") throw error;
+      // A worker in a custom mode cannot report to its parent either: the same
+      // host check runs for this direction, so it gets the same diagnosis.
+      const denied = await modeDeniedError(error, {
+        action: "notify",
+        senderSessionId: workerSessionId,
+        targetSessionId: target,
+        preamble: `The report was not delivered to session ${target}`,
+        details: { sessionId: target, kind },
+      }, ctx);
+      throw denied || error;
+    }
     if (receipt.sessionId !== target) throw taskError("INTERNAL", "Host returned a delivery for a different session");
     lastNotices.set(key, { at, messageId: receipt.messageId });
     try {
