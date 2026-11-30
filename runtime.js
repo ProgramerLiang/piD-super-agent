@@ -6,6 +6,10 @@ const PREFIX = "session/collaboration/";
 const SESSION_CREATE = "session/create";
 const SESSION_OPEN = "session/open";
 const SESSION_CONFIGURE = "session/configure";
+// `session/list` is a reviewed `read` operation whose rows carry `projectPath`,
+// which is how bootstrap finds an orchestrator session that already exists
+// instead of creating a second one for the same directory.
+const SESSION_LIST = "session/list";
 // The only interrupt entry the host exposes to a plugin: `agent/abort` is a
 // reviewed `write` operation whose request names the session and, optionally,
 // the turn. With a turn id the host refuses the call unless that turn is still
@@ -277,6 +281,7 @@ module.exports = {
   SESSION_ABORT,
   SESSION_CONFIGURE,
   SESSION_CREATE,
+  SESSION_LIST,
   SESSION_OPEN,
   TERMINAL_STATUSES,
   contextSessionId,

@@ -46,6 +46,11 @@ const MODE_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
 // Values that mean "do not bind a mode at all": the worker keeps whatever the
 // host would hand it, which is how this plugin behaved before modes existed.
 const MODE_OPT_OUT = new Set(["agent", "default", "none"]);
+// The orchestrator session has to stay in the literal `agent` mode: the host core
+// compares `sessions.mode` against it for both the sender and the receiver of a
+// session message, so any other mode can neither delegate nor be delegated to.
+const ORCHESTRATOR_MODE = "agent";
+const DEFAULT_ORCHESTRATOR_TITLE = "Orchestrator";
 
 const {
   MAX_SELECTED_SESSIONS,
@@ -54,6 +59,8 @@ const {
   SESSION_ABORT,
   SESSION_CONFIGURE,
   SESSION_CREATE,
+  SESSION_LIST,
+  SESSION_OPEN,
   TERMINAL_STATUSES,
   contextSessionId,
   deliveryOptions,
@@ -68,6 +75,7 @@ const {
 const { MAX_ACCEPTANCE_NOTE_CHARS, MAX_WORKERS } = require("./state.js");
 const { catalog, selectModel } = require("./models.js");
 const { collapse, workerRow, workerRows } = require("./cards.js");
+const { createBootstrap, normalizeDir: normalizeBootstrapDir } = require("./bootstrap.js");
 
 function resultSelector(args, sessionId) {
   const messageId = optionalText(args.messageId, "messageId");
@@ -1029,6 +1037,130 @@ function createActions(runtime, options = {}) {
     return { action: "workers", live: true, count: rows.length, workers: rows };
   }
 
+  /**
+   * Idempotent orchestrator bootstrap: the workspace prompt file plus the agent
+   * session that reads it.
+   *
+   * A custom mode cannot carry the orchestrator persona: the host core compares
+   * `sessions.mode` against the literal `agent` before it lets a session delegate
+   * or be delegated to, so the persona goes into the project-level prompt file and
+   * the session itself is created in `agent` mode. Nothing is silent here: an
+   * unreadable template, a refused `session/list` or a refused `session/create`
+   * each throw a coded error, and a failed `session/open` is reported in the
+   * receipt instead of being dropped.
+   */
+  async function bootstrap(args, ctx) {
+    contextSessionId(ctx);
+    if (args.open !== undefined && typeof args.open !== "boolean") {
+      throw taskError("INVALID_ARGUMENT", "open must be a boolean");
+    }
+    const requestedDir = optionalProjectPath(args.orchestrationDir);
+    const files = createBootstrap({
+      fs: options.fs,
+      path: options.path,
+      homedir: options.homedir,
+      pluginDir: options.pluginDir,
+    });
+    // A missing or unreadable template throws before anything is written.
+    const { dir, appendSystemMd } = files.run({ dir: requestedDir });
+
+    let listing;
+    try {
+      listing = await runtime.invokeOperation(SESSION_LIST, [], { signal: ctx.signal });
+    } catch (error) {
+      if (error?.code === "ABORTED") throw error;
+      throw taskError(
+        "BOOTSTRAP_SESSION_LOOKUP_FAILED",
+        `session/list failed, so an existing orchestrator session for ${dir} cannot be ruled out: ${String(error?.message || error).slice(0, 300)}`,
+        { dir, appendSystemMd, cause: error?.code || "UNKNOWN" },
+      );
+    }
+    const rows = Array.isArray(listing?.sessions) ? listing.sessions : Array.isArray(listing) ? listing : null;
+    if (!rows) {
+      throw taskError("BOOTSTRAP_SESSION_LOOKUP_FAILED", "session/list returned no session array", { dir, appendSystemMd });
+    }
+    const wanted = normalizeBootstrapDir(dir);
+    const matches = rows.filter((row) => row && typeof row.id === "string" && row.id.trim() &&
+      normalizeBootstrapDir(row.projectPath) === wanted);
+    // An agent-mode row is preferred, because any other mode cannot delegate.
+    const existing = matches.find((row) => row.mode === ORCHESTRATOR_MODE) || matches[0];
+
+    const warnings = [];
+    let sessionId;
+    let reused = false;
+    let appliedMode;
+    if (existing) {
+      sessionId = existing.id.trim();
+      reused = true;
+      appliedMode = typeof existing.mode === "string" ? existing.mode : null;
+      if (appliedMode !== ORCHESTRATOR_MODE) {
+        warnings.push(
+          `reused session ${sessionId} is not in agent mode${appliedMode ? ` (${appliedMode})` : ""}; the host refuses session messages to such a session`,
+        );
+      }
+    } else {
+      const title = optionalText(args.title, "title", 80) || DEFAULT_ORCHESTRATOR_TITLE;
+      let created;
+      try {
+        created = await runtime.invokeOperation(
+          SESSION_CREATE,
+          [{ projectPath: dir, title, mode: ORCHESTRATOR_MODE }],
+          { signal: ctx.signal, read: false },
+        );
+      } catch (error) {
+        if (error?.code === "ABORTED") throw error;
+        throw taskError(
+          "BOOTSTRAP_SESSION_FAILED",
+          `session/create was refused for ${dir}: ${String(error?.message || error).slice(0, 300)}`,
+          { dir, appendSystemMd, cause: error?.code || "UNKNOWN" },
+        );
+      }
+      sessionId = typeof created?.session?.id === "string" ? created.session.id.trim() : "";
+      if (!sessionId) {
+        throw taskError("BOOTSTRAP_SESSION_FAILED", "session/create returned no session id", { dir, appendSystemMd });
+      }
+      appliedMode = typeof created?.session?.mode === "string" ? created.session.mode : ORCHESTRATOR_MODE;
+      if (appliedMode !== ORCHESTRATOR_MODE) {
+        throw taskError(
+          "BOOTSTRAP_MODE_REJECTED",
+          `session/create bound mode ${appliedMode} instead of ${ORCHESTRATOR_MODE}; that session could neither delegate nor be delegated to`,
+          { dir, sessionId, mode: appliedMode },
+        );
+      }
+    }
+
+    let opened = false;
+    let openError;
+    if (args.open !== false) {
+      try {
+        await runtime.invokeOperation(SESSION_OPEN, [sessionId], { signal: ctx.signal });
+        opened = true;
+      } catch (error) {
+        if (error?.code === "ABORTED") throw error;
+        openError = { code: error?.code || "UNKNOWN", message: String(error?.message || error).slice(0, 300) };
+        warnings.push(`session/open failed for ${sessionId}: ${openError.message}`);
+      }
+    }
+
+    return {
+      action: "bootstrap",
+      dir,
+      appendSystemMd,
+      session: {
+        id: sessionId,
+        reused,
+        mode: appliedMode,
+        wantedMode: ORCHESTRATOR_MODE,
+        opened,
+        ...(openError ? { openError } : {}),
+      },
+      // The project prompt applies to every session in that workspace, so the
+      // orchestrator workspace has to stay separate from any worker projectPath.
+      note: "the orchestrator persona lives in the project prompt; keep every worker projectPath different from this directory",
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
   async function execute(args, ctx) {
     runtime.assertActive(ctx?.signal);
     if (!args || typeof args !== "object" || Array.isArray(args)) throw taskError("INVALID_ARGUMENT", "SessionTask arguments must be an object");
@@ -1047,6 +1179,7 @@ function createActions(runtime, options = {}) {
       case "accept": return accept(args, ctx);
       case "cancel": return cancel(args, ctx);
       case "workers": return workers(args, ctx);
+      case "bootstrap": return bootstrap(args, ctx);
       case "models": {
         contextSessionId(ctx);
         const models = catalog(await runtime.models({ signal: ctx.signal }));

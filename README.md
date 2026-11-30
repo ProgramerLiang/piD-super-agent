@@ -145,6 +145,7 @@ PI-Desktop 插件 · id `corripo.superagent-orchestrator` · 版本 `0.2.0` · M
 | `cancel` | 取消协作工作，**不删除会话** | 必填 `sessionId`；可选 `messageId` |
 | `list` | 宿主会话目录（≤100 条）+ 本插件 worker 的实时状态 | 无 |
 | `models` | 已配置模型清单 + `automaticCandidates`（允许自动委派的）+ `defaultModel` | 无 |
+| `bootstrap` | 幂等引导「主 agent 编排会话」：写编排者工作区的 `.pi/APPEND_SYSTEM.md`，复用或新建 `agent` 模式会话并聚焦；详见 [5.7](#57-编排者工作区与-bootstrap) | 可选 `orchestrationDir`（绝对路径，默认 `~/orchestration`）`title`（≤80）`open`（默认 `true`，`false` 则只建不聚焦） |
 
 `sessionId` 有兼容别名 `workerId`，`sessionIds` 有别名 `workerIds`；两者同时给出且不一致会报错，不会二选一。
 
@@ -304,6 +305,33 @@ cp modes/worker/mode.md       ~/.pi/modes/worker/mode.md
 
 模板本身已用宿主解析器验证过（`MODE_ID_RE`、`MODE_KEYS`、正文禁 `{{...}}`、`promptBytes ≤ 16 KiB`）。自定义 mode 会丢掉 `ScheduledTask*`、Computer 一类只挂在内置 mode 上的工具——这是宿主的按 mode 挂载行为，不是插件挑的。
 
+### 5.7 编排者工作区与 `bootstrap`
+
+**为什么不「把你当前会话切到 orchestrator mode」：** 宿主的会话消息检查是逐字节比对 `mode === "agent"`（发送方和接收方都查），自定义 mode 一律拿不到协作能力；`mode.md` 里的 `permission: agent` 只在 JS 侧工具白名单生效，宿主核心从不读它。所以编排者人格只能落在**项目级 prompt** `<workspace>/.pi/APPEND_SYSTEM.md`（宿主的 `customSystemPromptDirs`：project = `<workspaceRoot>/.pi`，global = `~/.pi/agent`），会话本身留在 `agent` 模式。
+
+`bootstrap` 一次做完三件事，且**幂等**：
+
+1. 若 `<dir>/.pi/APPEND_SYSTEM.md` 不存在（`dir` 默认 `~/orchestration`，可用 `orchestrationDir` 传绝对路径），用 `~/.pi/modes/orchestrator/mode.md` 的**正文**（`---` 之间的 frontmatter 全部丢弃）写入，首行是 `<!-- pi-orchestrator:generated -->`。mode 没装时退回插件自带的 `modes/orchestrator/mode.md`，回执里的 `source` 写 `mode` 或 `bundled`。
+2. 已存在就**不覆盖**：带标记 → 原样保留；不带标记 → 也原样保留，回执里 `hasMarker:false`、`kept:true`、`note` 说明「已存在，未改动」。写入用 `wx` 打头，并发输掉时也只报「已存在」。
+3. 用 `session/list` 找 `projectPath` 等于该目录的会话（归一化后比较，`/x/` 与 `/x` 是同一目录）。找到就复用并 `session/open` 聚焦；找不到才 `session/create`，mode 写死 `agent`——这是派活能成功的前提。宿主若回来的 mode 不是 `agent`，报 `BOOTSTRAP_MODE_REJECTED`，而不是留下一个派不动活的会话。
+
+```jsonc
+{ "action": "bootstrap" }
+```
+
+回执形如：
+
+```jsonc
+{
+  "action": "bootstrap",
+  "dir": "/home/你/orchestration",
+  "appendSystemMd": { "path": "…/orchestration/.pi/APPEND_SYSTEM.md", "created": true, "hasMarker": true, "kept": false, "source": "mode", "templatePath": "…" },
+  "session": { "id": "…", "reused": false, "mode": "agent", "wantedMode": "agent", "opened": true }
+}
+```
+
+**副作用与边界：** `.pi/APPEND_SYSTEM.md` 对该 workspace 下**所有**会话生效，所以编排者目录必须和任何 worker 的 `projectPath` 分开。`session/list` 被宿主拒绝时不会退化成「直接建一个」（那会重复建），而是报 `BOOTSTRAP_SESSION_LOOKUP_FAILED` 并把已完成的文件部分一起放在 `details` 里；`session/create` 被拒报 `BOOTSTRAP_SESSION_FAILED`；`session/open` 失败只在回执里写 `session.openError` 与 `warnings`，不吞掉已建好的会话 id。只在调用 `bootstrap` 时做事，**不在 `onLoad` 自动跑**：`session/list` 的结果会被宿主按「插件在该项目是否激活」过滤，项目级安装下自动跑有重复建会话的风险。
+
 ---
 
 ## 6. Workers 视图
@@ -360,17 +388,18 @@ cp modes/worker/mode.md       ~/.pi/modes/worker/mode.md
 ## 9. 开发与测试
 
 ```bash
-node --test tests/     # 101 个测试
+node --test tests/     # 117 个测试
 ```
 
 覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染、`spawnIn` 的参数处理与失败路径、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）。
-覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染、`spawnIn` 的参数处理与失败路径（含 mode 绑定、`MODE_NOT_FOUND` 回退、`MODE_NOT_AGENT` 拒投递）、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）。
+覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染、`spawnIn` 的参数处理与失败路径（含 mode 绑定、`MODE_NOT_FOUND` 回退、`MODE_NOT_AGENT` 拒投递）、`bootstrap` 的幂等写文件与 `session/list` 复用/`session/create` 失败路径、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）。
 打包前用 **PluginCheck** 校验，用 **PluginPack** 出 `.piplug`。
 
 | 文件 | 职责 |
 | --- | --- |
 | `main.js` | 加载/卸载、注册工具、启动 watcher、视图的 `onPanelInvoke` |
-| `actions.js` | 14 个 `SessionTask` action（含 `send` 打断式投递、`notify` 上报与 `setModel`） |
+| `actions.js` | 15 个 `SessionTask` action（含 `send` 打断式投递、`notify` 上报、`setModel` 与 `bootstrap`） |
+| `bootstrap.js` | 编排者工作区：幂等写 `<dir>/.pi/APPEND_SYSTEM.md`（mode 正文 + `<!-- pi-orchestrator:generated -->` 标记） |
 | `runtime.js` | 带 abort 的 `desktop.invoke` / 宿主 API 网关，超时与预算 |
 | `state.js` | 插件设置里的有界 worker store（settings version 4） |
 | `watcher.js` | `session:turnEnded` → 读回交付 → 结果卡 |
