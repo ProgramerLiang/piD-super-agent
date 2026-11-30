@@ -132,7 +132,7 @@ PI-Desktop 插件 · id `corripo.superagent-orchestrator` · 版本 `0.2.0` · M
 | action | 作用 | 关键参数 |
 | --- | --- | --- |
 | `spawn` | 走 `session/collaboration/spawn`，worker 落在**调用者自己的项目**里 | 必填 `task`（≤65536）；可选 `title`（≤80）`model` `notifyOnCompletion` `idempotencyKey` |
-| `spawnIn` | 走 `session/create` + `session/collaboration/send`，worker 落在 `projectPath` 指定的项目 | 必填 `task`；可选 `projectPath` `title` `model` `notifyOnCompletion` `idempotencyKey`；没有 `projectPath` 退化为 `spawn` |
+| `spawnIn` | 走 `session/create` + `session/collaboration/send`，worker 落在 `projectPath` 指定的项目 | 必填 `task`；可选 `projectPath` `title` `model` `notifyOnCompletion` `idempotencyKey` `workerMode`（opt-in，缺省不绑 mode，详见 [5.6](#56-模式mode与-workermode)）；没有 `projectPath` 退化为 `spawn` |
 | `send` | 向已有会话投递一轮；默认**先投递，再打断旧轮次**，沿用该会话**已有的模型与上下文** | 必填 `sessionId` + `message`；可选 `kind`（`task`/`message`）`notifyOnCompletion` `idempotencyKey` `interrupt`（默认 `true`，设 `false` 退回排队）；传 `model` 报 `INVALID_ARGUMENT` |
 | `notify` | worker 中途向派生它的父会话上报进度/提问/受阻，**不结束也不打断自己的回合** | 必填 `text`；可选 `kind`（`progress`/`question`/`blocked`）`sessionId`；同一 worker+kind 默认最少间隔 5000 ms（插件设置 `notifyMinIntervalMs` 可调） |
 | `setModel` | 给**本插件已跟踪、当前空闲**的 worker 切换 provider/model，保留项目与会话上下文 | 必填 `sessionId` + `model`（key/别名）或 `providerId`+`modelId` 成对；可选 `thinkingLevel`；详见 [5.5](#55-setmodel换模型) |
@@ -271,6 +271,39 @@ sessionId: 9f31...
 - **目标校验**：`model` 按 `models` action 的同一份已配置模型清单解析；显式 `providerId`+`modelId` 也必须命中 ready 配置。未配置或不匹配返回 `MODEL_NOT_FOUND`；参数不全返回 `INVALID_ARGUMENT`。
 - **失败模式**：非本插件跟踪的会话返回 `WORKER_NOT_FOUND`；busy 返回 `SESSION_BUSY`。configure 调用返回后会再读一次宿主状态，只有 `providerId`/`modelId`（以及传了的 `thinkingLevel`）都与请求一致，才返回 `verified:true`；不一致报 `MODEL_CHANGE_UNVERIFIED`，不会把“请求已发出”当成功。
 
+### 5.6 模式（mode）与 `workerMode`
+
+宿主把「系统提示词」按 **mode** 组装：内置 `agent` / `plan` 用编译进去的提示词，自定义 mode 用 `~/.pi/modes/<id>/mode.md`（YAML front matter + 正文）。本插件带两份模板，供你手动安装：
+
+```bash
+mkdir -p ~/.pi/modes/{orchestrator,worker}
+cp modes/orchestrator/mode.md ~/.pi/modes/orchestrator/mode.md
+cp modes/worker/mode.md       ~/.pi/modes/worker/mode.md
+```
+
+`modes/orchestrator/mode.md` 给**主会话**用（负责拆解、派活、验收，不越级动手）；`modes/worker/mode.md` 给 **worker** 用（只做被派的那一件事，报告末尾必须给 `state` / `human_action` 两行）。两份都用 `permission: agent`——`contract` 会注入只读约束并只放行 plan-safe 动作，主会话在那种模式下连 `spawn` 都调不了。
+
+**`workerMode` 是 opt-in，默认不绑。** `spawnIn` 不传 `workerMode` 时，会话按宿主默认的 `agent` 创建，行为与本插件加 mode 支持之前完全一致；传 `'agent'` / `'default'` / `'none'` 同样不绑。回执里的 `mode` 字段始终如实反映结果：`applied` 是**实际绑上的 mode id**，没绑上就是 `null`——成功为 `{ requested: 'worker', applied: 'worker' }`，什么都没要求为 `{ requested: null, applied: null }`。
+
+```jsonc
+// 默认：不绑 mode
+{ "action": "spawnIn", "projectPath": "/path/to/repo", "task": "..." }
+
+// 显式绑定（先按上面的命令装好模板）
+{ "action": "spawnIn", "projectPath": "/path/to/repo", "task": "...", "workerMode": "worker" }
+```
+
+两条失败路径分得很清：
+
+- **mode 没装**：`session/create` 返回 `MODE_NOT_FOUND`（`Mode "x" is not available`）时，插件**去掉 mode 重试一次**，派活照常进行。回执为 `mode: { requested: 'worker', applied: null, fallback: 'agent', reason: 'mode-not-installed' }`。
+- **mode 装了但宿主拒投递**：报 `DELIVERY_FAILED`，`details.cause` 为 `MODE_NOT_AGENT`，消息里点名是哪个 mode 挡住的，并提示改用 `workerMode: 'agent'` 重试。
+
+**为什么会撞上第二条（宿主限制，非本插件缺陷）：** 宿主对会话消息的检查是**按目标会话的 mode id** 做的——只要不是 `agent`，就返回 `PERMISSION_DENIED: session communication requires Agent mode`，`plan` 这类内置只读模式也一样。后果是：绑了 `worker` 的 `spawnIn` 会**建出会话但投不进任务**，留下一个空 worker。这条串来自编译后的 `pi-desktop-host-core`（同处还有 `workers may message existing sessions but cannot create further workers`、`AGENT_BUSY: target session inbox is full`），本仓库无法绕过，所以默认不绑——把「每次派活都产生空会话」这种代价交回给显式选择的人。
+
+**主会话切到 `orchestrator` 只能手动。** 插件不会静默改你当前会话的 mode：`session/configure` 被宿主标为 dangerous（每次都弹原生 Allow），且切 mode 会 `dropTurn()` 打断你正在进行的回合。要换就在界面里自己切。
+
+模板本身已用宿主解析器验证过（`MODE_ID_RE`、`MODE_KEYS`、正文禁 `{{...}}`、`promptBytes ≤ 16 KiB`）。自定义 mode 会丢掉 `ScheduledTask*`、Computer 一类只挂在内置 mode 上的工具——这是宿主的按 mode 挂载行为，不是插件挑的。
+
 ---
 
 ## 6. Workers 视图
@@ -289,6 +322,8 @@ sessionId: 9f31...
 ## 7. 已知限制
 
 - **worker 不能再派生 worker。** 宿主对 worker 发起 `spawn` 会返回 `PERMISSION_DENIED: workers may message existing sessions but cannot create further workers`。
+- **非 `agent` 模式的会话收不到协作消息。** 宿主按目标会话的 mode id 拒绝：`PERMISSION_DENIED: session communication requires Agent mode`。所以 `workerMode` 默认不绑，绑了非 `agent` mode 的 `spawnIn` 会建出收不到任务的空会话（详见 [5.6](#56-模式mode与-workermode)）。
+- **自定义 mode 的工具集由宿主决定。** `ScheduledTask*`、Computer 一类工具只挂在内置 mode 上，切到自定义 mode 就没了；插件无法补挂。
 - **完成通知只在派发时确定。** `notifyOnCompletion` 是 `spawn` / `spawnIn` / `send` / `supervise` 那一次投递的参数，投出去之后没有任何 action 能改它；要换模式只能再发一轮 `send`。`idempotencyKey` 同理，只用于重试同一次投递。
 - **并发有上限，且由宿主强制。** 超限返回 `LIMIT_EXCEEDED: active worker limit reached`。插件自己这一层的上限是明确的：store 最多 128 行、单次最多选 16 个会话、`supervise` 最多 4 个并行投递。宿主侧的活跃 worker 具体数字没有在本仓库代码里出现，也没有官方文档写死，所以这里不复述。
 - **没有独立的 steer 操作。** `agent/steer` 不在插件可调用的操作表里；`send` 的 `interrupt:true` 是用「先投递 + 只打断旧轮 + 回查重投」组合出来的等价能力，不是把文本插进正在生成的上下文。
@@ -325,23 +360,25 @@ sessionId: 9f31...
 ## 9. 开发与测试
 
 ```bash
-node --test tests/     # 80 个测试
+node --test tests/     # 101 个测试
 ```
 
 覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染、`spawnIn` 的参数处理与失败路径、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）。
-
+覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染、`spawnIn` 的参数处理与失败路径（含 mode 绑定、`MODE_NOT_FOUND` 回退、`MODE_NOT_AGENT` 拒投递）、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）。
 打包前用 **PluginCheck** 校验，用 **PluginPack** 出 `.piplug`。
 
 | 文件 | 职责 |
 | --- | --- |
 | `main.js` | 加载/卸载、注册工具、启动 watcher、视图的 `onPanelInvoke` |
-| `actions.js` | 13 个 `SessionTask` action（含 `send` 打断式投递与 `notify`） |
+| `actions.js` | 14 个 `SessionTask` action（含 `send` 打断式投递、`notify` 上报与 `setModel`） |
 | `runtime.js` | 带 abort 的 `desktop.invoke` / 宿主 API 网关，超时与预算 |
 | `state.js` | 插件设置里的有界 worker store（settings version 4） |
 | `watcher.js` | `session:turnEnded` → 读回交付 → 结果卡 |
 | `deliver.js` | 按序探测授权的卡片投递 |
 | `cards.js` | 纯文本/行渲染与状态契约解析（全量单测） |
 | `models.js` | 模型目录与按名字/能力选模型 |
+| `modes/orchestrator/mode.md` | 主会话用的 mode 模板（拆解、派活、验收） |
+| `modes/worker/mode.md` | worker 用的 mode 模板（只做被派的那一件事 + 两行状态契约） |
 | `views/workers.html` | Workers 视图 |
 | `tests/` | `node:test` 套件 |
 

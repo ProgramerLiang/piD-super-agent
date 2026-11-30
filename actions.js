@@ -36,6 +36,16 @@ const MAX_NOTIFY_MIN_INTERVAL_MS = 600_000;
 const BUSY_STATUSES = new Set(["running", "waiting_permission"]);
 // What counts as "the new instruction actually reached a turn".
 const STARTED_STATUSES = new Set(["running", "completed", "failed", "interrupted"]);
+// A mode id the host will accept (`MODE_ID_RE` in the desktop main process).
+// Anything else is refused before `session/create` gets to run.
+const MODE_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
+// No mode is bound unless the caller names one via `workerMode` (see below).
+// The host refuses to deliver a session message to a session whose mode is not
+// `agent` (verified: `PERMISSION_DENIED: session communication requires Agent
+// mode`), so binding a template by default would break every dispatch.
+// Values that mean "do not bind a mode at all": the worker keeps whatever the
+// host would hand it, which is how this plugin behaved before modes existed.
+const MODE_OPT_OUT = new Set(["agent", "default", "none"]);
 
 const {
   MAX_SELECTED_SESSIONS,
@@ -154,6 +164,90 @@ function createActions(runtime, options = {}) {
     return value;
   }
 
+  /**
+   * The mode a created worker should be bound to, or undefined for none.
+   *
+   * `workerMode` is caller input and defaults to **none**: the worker keeps
+   * whatever the host hands it, exactly as before modes existed. Opting in binds
+   * the id through `session/create`; `agent` / `default` / `none` state that
+   * intent explicitly. Anything else has to be a host-legal mode id, because
+   * `session/create` refuses the rest.
+   *
+   * Why opt-in: a host that answers `PERMISSION_DENIED: session communication
+   * requires Agent mode` on delivery leaves a created worker with no task, which
+   * is strictly worse than an agent-mode worker with the orchestrator prompt.
+   * The caller decides that trade-off, not this default.
+   */
+  function workerMode(args) {
+    const requested = optionalText(args.workerMode, "workerMode", 64);
+    if (requested === undefined) return undefined;
+    if (MODE_OPT_OUT.has(requested)) return undefined;
+    if (!MODE_ID_RE.test(requested)) {
+      throw taskError(
+        "INVALID_ARGUMENT",
+        `workerMode must be a mode id matching ${MODE_ID_RE}, or one of: ${[...MODE_OPT_OUT].join(", ")}`,
+        { workerMode: requested },
+      );
+    }
+    return requested;
+  }
+
+  /**
+   * A create that names a mode this machine does not have.
+   *
+   * The desktop main process resolves the mode definition before it creates the
+   * session (`snapshotFor` inside the `session/create` handler) and fails with
+   * `MODE_NOT_FOUND`, so this is a refusal rather than a half-created worker.
+   */
+  function isMissingMode(error) {
+    if (error?.code === "MODE_NOT_FOUND") return true;
+    return /mode\b[^.]{0,160}is not available/i.test(String(error?.message || ""));
+  }
+
+  /**
+   * The host refusing to deliver into a session whose mode is not `agent`.
+   *
+   * The check lives in the desktop host core, not in this plugin: a plan-mode
+   * session created by `session/create` answers
+   * `PERMISSION_DENIED: session communication requires Agent mode` on every
+   * `session/collaboration/send`, whoever the sender is. Detecting it lets the
+   * error name the actual cause instead of a generic delivery failure.
+   */
+  function isModeDenied(error) {
+    const message = String(error?.message || error || "");
+    return /requires Agent mode/i.test(message) || /session communication requires Agent mode/i.test(message);
+  }
+
+  /**
+   * Create the worker session, binding `mode` when one was asked for.
+   *
+   * A mode that is not installed must not cost the caller the dispatch, so the
+   * create is retried once without a mode and the fallback is reported in the
+   * receipt instead of hidden. Every other failure is rethrown unchanged.
+   */
+  async function createSession({ project, title, selected, mode, signal }) {
+    const base = {
+      projectPath: project,
+      ...(title ? { title } : {}),
+      ...(selected ? { providerId: selected.model.providerId, modelId: selected.model.modelId } : {}),
+    };
+    if (!mode) {
+      const created = await runtime.invokeOperation(SESSION_CREATE, [base], { signal, read: false });
+      return { created, mode: { requested: null, applied: null } };
+    }
+    try {
+      const created = await runtime.invokeOperation(SESSION_CREATE, [{ ...base, mode }], { signal, read: false });
+      return { created, mode: { requested: mode, applied: mode } };
+    } catch (error) {
+      if (error?.code === "ABORTED") throw error;
+      if (!isMissingMode(error)) throw error;
+      const created = await runtime.invokeOperation(SESSION_CREATE, [base], { signal, read: false });
+      return {
+        created,
+        mode: { requested: mode, applied: null, fallback: "agent", reason: "mode-not-installed" },
+      };
+    }
+  }
   async function spawn(args, ctx) {
     const owner = contextSessionId(ctx);
     const task = text(args.task, "task", 65_536);
@@ -193,10 +287,16 @@ function createActions(runtime, options = {}) {
     const task = text(args.task, "task", 65_536);
     const title = optionalText(args.title, "title", 80);
     const project = optionalProjectPath(args.projectPath);
+    const requestedMode = workerMode(args);
     // No projectPath: the caller asked for the ordinary spawn.
     if (!project) {
       const receipt = await spawn(args, ctx);
-      return { ...receipt, action: "spawnIn", spawned: "spawn", projectPath: null, degraded: "spawn-no-project-path" };
+      return {
+        ...receipt, action: "spawnIn", spawned: "spawn", projectPath: null, degraded: "spawn-no-project-path",
+        // `session/collaboration/spawn` takes no mode, so a worker created this
+        // way reads whatever prompt the caller's own mode gives it.
+        ...(requestedMode ? { mode: { requested: requestedMode, applied: null, reason: "spawn-has-no-mode" } } : {}),
+      };
     }
     const requestedModel = optionalText(args.model, "model", 512);
     const options = deliveryOptions(args);
@@ -206,12 +306,11 @@ function createActions(runtime, options = {}) {
       : undefined;
 
     let created;
+    let boundMode;
     try {
-      created = await runtime.invokeOperation(SESSION_CREATE, [{
-        projectPath: project,
-        ...(title ? { title } : {}),
-        ...(selected ? { providerId: selected.model.providerId, modelId: selected.model.modelId } : {}),
-      }], { signal: ctx.signal, read: false });
+      ({ created, mode: boundMode } = await createSession({
+        project, title, selected, mode: requestedMode, signal: ctx.signal,
+      }));
     } catch (error) {
       if (error?.code === "ABORTED") throw error;
       throw taskError(
@@ -251,10 +350,11 @@ function createActions(runtime, options = {}) {
       } catch {
         // A history write failure must not mask the delivery error.
       }
+      const denied = boundMode?.applied ? isModeDenied(error) : false;
       throw taskError(
         "DELIVERY_FAILED",
-        `Session ${sessionId} was created but the task could not be delivered: ${String(error?.message || error).slice(0, 300)}`,
-        { sessionId, projectPath: project, cause: error?.code || "UNKNOWN" },
+        `Session ${sessionId} was created but the task could not be delivered: ${String(error?.message || error).slice(0, 300)}${denied ? ` (the host refuses session messages to a session whose mode is "${boundMode.applied}"; retry with workerMode:"agent")` : ""}`,
+        { sessionId, projectPath: project, cause: denied ? "MODE_NOT_AGENT" : error?.code || "UNKNOWN" },
       );
     }
     if (receipt.sessionId !== sessionId) throw taskError("INTERNAL", "Host returned a delivery for a different session");
@@ -268,6 +368,7 @@ function createActions(runtime, options = {}) {
       action: "spawnIn", ...receipt, accepted: true,
       projectPath: project,
       spawned: "session-create",
+      mode: boundMode,
       ...(selected ? { requestedModel: selected.model.key, modelSelection: selected.selection } : {}),
       ...([createdWarning, warning].filter(Boolean).length
         ? { warning: [createdWarning, warning].filter(Boolean).join("; ") }
