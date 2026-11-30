@@ -200,12 +200,17 @@ function resultCard({ title, sessionId, summary, outcome = "completed", projectP
       ...(action ? { humanAction: action } : {}),
       summary: body,
       text: lines.join("\n"),
-      oneLine: clip(`子会话${label}·需要你决定：${name}`, ONE_LINE_CHARS),
+      oneLine: clip(`子会话${label} · 需要你决定：${name}`, ONE_LINE_CHARS),
     };
   }
 
+  // `failed` is both an outcome label (失败) and a contract word, and a failed
+  // turn normally reports `state: failed`: writing `【子会话失败 · failed】`
+  // states the same fact twice. Any state word that only repeats the label is
+  // dropped; the field itself is still returned below.
+  const nuance = state && state !== outcome ? ` · ${state}` : "";
   const lines = [
-    `【子会话${label}${state ? ` · ${state}` : ""}】${name}`,
+    `【子会话${label}${nuance}】${name}`,
     ...(body ? [body] : ["（没有可读的结果摘要）"]),
     ...(projectPath ? [`项目：${projectPath}`] : []),
     `sessionId: ${id}`,

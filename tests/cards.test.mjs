@@ -63,6 +63,18 @@ test("resultCard has an explicit empty-summary line and a failed label", () => {
   assert.equal(card.oneLine, "子会话失败：T（w）");
 });
 
+test("resultCard does not repeat a contract word that only repeats the label", () => {
+  const card = resultCard({
+    title: "T", sessionId: "w", summary: "boom", outcome: "failed", status: { state: "failed", human_action: "none" },
+  });
+  assert.match(card.text, /^【子会话失败】T/);
+  assert.equal(card.state, "failed");
+  const mixed = resultCard({
+    title: "T", sessionId: "w", summary: "boom", outcome: "completed", status: { state: "failed", human_action: "none" },
+  });
+  assert.match(mixed.text, /^【子会话完成 · failed】T/);
+});
+
 test("resultCard keeps the first 300 characters of a long report", () => {
   const card = resultCard({ title: "T", sessionId: "w", summary: "y".repeat(1000) });
   assert.equal(card.summary.length, 300);

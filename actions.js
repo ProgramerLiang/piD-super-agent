@@ -5,8 +5,6 @@ const { randomUUID } = require("node:crypto");
 // Live status reads per batch in the Workers view. Eight parallel reads fit the
 // host's 5 s read budget and keep a 128-row refresh inside the 30 s bridge call.
 const REFRESH_BATCH_SIZE = 8;
-// `workers` is a tool call (110 s budget), so it can afford every row; the
-// deadline keeps one call bounded even with a full list.
 // Default delivery mode for spawn / spawnIn / send / supervise.
 //
 // Completion callbacks are on by default: a delegation is asynchronous work,
@@ -18,6 +16,8 @@ const DEFAULT_NOTIFY_ON_COMPLETION = true;
 // A correction is expected to take effect now, so `send` interrupts the turn
 // that was running before it unless the caller sets `interrupt: false`.
 const DEFAULT_INTERRUPT = true;
+// `workers` is a tool call (110 s budget), so it can afford every row; the
+// deadline keeps one call bounded even with a full list.
 const TOOL_REFRESH_BUDGET_MS = 60_000;
 // Read-back budget for one steered delivery: 10 x 200 ms. The host settles a
 // queued message into a turn within a poll or two, so this is a safety net, not
@@ -30,6 +30,9 @@ const MAX_WITHDRAW_RETRIES = 3;
 const NOTICE_KINDS = new Set(["progress", "question", "blocked"]);
 const MAX_NOTICE_CHARS = 8_000;
 const MAX_NOTICE_SUMMARY_CHARS = 300;
+// The `task` field of a result read is a preview, not the payload: a task can be
+// 64 KiB, so it is collapsed and cut with an ellipsis instead of raw-sliced.
+const TASK_PREVIEW_CHARS = 240;
 const DEFAULT_NOTIFY_MIN_INTERVAL_MS = 5_000;
 const MAX_NOTIFY_MIN_INTERVAL_MS = 600_000;
 // Statuses in which a session is doing work right now.
@@ -51,6 +54,14 @@ const MODE_OPT_OUT = new Set(["agent", "default", "none"]);
 // session message, so any other mode can neither delegate nor be delegated to.
 const ORCHESTRATOR_MODE = "agent";
 const DEFAULT_ORCHESTRATOR_TITLE = "Orchestrator";
+// Mirror of the tool's `action` enum in manifest.json (same order). The switch in
+// `execute` is the authority for behavior; this list exists so a wrong action name
+// gets a usable answer instead of a dead end, and tests/manifest.test.mjs fails if
+// the two ever drift apart.
+const SESSION_TASK_ACTIONS = [
+  "spawnIn", "spawn", "send", "notify", "setModel", "supervise", "status", "workers",
+  "wait", "bootstrap", "result", "accept", "cancel", "list", "models",
+];
 
 const {
   MAX_SELECTED_SESSIONS,
@@ -74,7 +85,7 @@ const {
 } = require("./runtime.js");
 const { MAX_ACCEPTANCE_NOTE_CHARS, MAX_WORKERS } = require("./state.js");
 const { catalog, selectModel } = require("./models.js");
-const { collapse, workerRow, workerRows } = require("./cards.js");
+const { collapse, summarize, workerRow, workerRows } = require("./cards.js");
 const { createBootstrap, normalizeDir: normalizeBootstrapDir } = require("./bootstrap.js");
 
 function resultSelector(args, sessionId) {
@@ -88,7 +99,7 @@ function resultWorker(sessionId, result) {
   return {
     sessionId,
     status: message?.status || "idle",
-    ...(message ? { messageId: message.id, task: String(message.content || "").slice(0, 240), title: message.targetTitle } : {}),
+    ...(message ? { messageId: message.id, task: summarize(message.content, TASK_PREVIEW_CHARS), title: message.targetTitle } : {}),
     ...(message?.turnId ? { turnId: message.turnId } : {}),
     ...(message?.status === "completed" && message.result ? { report: message.result } : {}),
     ...(message?.error ? { error: message.error } : {}),
@@ -408,6 +419,7 @@ function createActions(runtime, options = {}) {
       const receipt = await spawn(args, ctx);
       return {
         ...receipt, action: "spawnIn", spawned: "spawn", projectPath: null, degraded: "spawn-no-project-path",
+        note: "no projectPath was given, so nothing new was created: this is the ordinary spawn and the worker works in the caller's own project.",
         // `session/collaboration/spawn` takes no mode, so a worker created this
         // way reads whatever prompt the caller's own mode gives it.
         ...(requestedMode ? { mode: { requested: requestedMode, applied: null, reason: "spawn-has-no-mode" } } : {}),
@@ -872,7 +884,7 @@ function createActions(runtime, options = {}) {
       before,
       applied: after,
       verified: true,
-      note: "session/configure is dangerous: the host requires confirm:true and shows its own native Allow once / Deny dialog. If you denied it, the call fails with PERMISSION_DENIED and nothing was changed. The session was idle; no turn was interrupted and no task was re-sent. Send the next task normally and it uses the new model.",
+      note: "session/configure is dangerous: the host requires confirm:true and shows its own native Allow once / Deny dialog, and only a refusal (PERMISSION_DENIED) would have left the session unchanged. The session was idle; no turn was interrupted and no task was re-sent. Send the next task normally and it uses the new model.",
     };
   }
 
@@ -1334,10 +1346,10 @@ function createActions(runtime, options = {}) {
         const models = catalog(await runtime.models({ signal: ctx.signal }));
         return { action, models, automaticCandidates: models.filter((row) => row.availableForSubagents), defaultModel: models.find((row) => row.isDefault)?.key || null };
       }
-      default: throw taskError("INVALID_ARGUMENT", `Unsupported SessionTask action: ${action}`);
+      default: throw taskError("INVALID_ARGUMENT", `Unsupported SessionTask action: ${action}. Valid actions: ${SESSION_TASK_ACTIONS.join(", ")}`);
     }
   }
   return { execute, refreshWorkers, readStatus, applyStatus };
 }
 
-module.exports = { NOTICE_MARKER, createActions, noticeContent, noticeKind, resultSelector, resultWorker };
+module.exports = { NOTICE_MARKER, SESSION_TASK_ACTIONS, createActions, noticeContent, noticeKind, resultSelector, resultWorker };

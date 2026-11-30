@@ -23,6 +23,7 @@ test("spawnIn without projectPath degrades to the ordinary spawn and says so", a
   assert.equal(result.spawned, "spawn");
   assert.equal(result.degraded, "spawn-no-project-path");
   assert.equal(result.projectPath, null);
+  assert.match(result.note, /caller's own project/);
   assert.equal(result.sessionId, "worker-1");
   assert.equal(result.messageId, "worker-1-msg-1");
   assert.equal(result.status, "queued");

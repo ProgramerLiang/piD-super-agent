@@ -24,3 +24,9 @@ test("manifest documents the new behavior in both safety notes", () => {
 test("the reviewed host operation required for interrupt is exported", () => {
   assert.equal(runtime.SESSION_ABORT, "agent/abort");
 });
+
+test("the action list quoted in the invalid-action error matches the tool enum", () => {
+  const { SESSION_TASK_ACTIONS } = require("../actions.js");
+  const declared = manifest.contributes.agentTools[0].schema.properties.action.enum;
+  assert.deepEqual([...SESSION_TASK_ACTIONS].sort(), [...declared].sort());
+});

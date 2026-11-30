@@ -159,6 +159,12 @@
           countLive: "{count} workers | live status {time}",
           countCached: "{count} workers | cached, refresh for live status",
           cardDegraded: " | result card degraded: {list}",
+          channelMessage: "result message",
+          channelSuggest: "composer hint",
+          channelToast: "toast",
+          reasonPERMISSION_DENIED: "not allowed",
+          reasonUNSUPPORTED: "not supported by this host",
+          reasonCONFIRMATION_REQUIRED: "needs confirmation",
           openFailed: "Cannot open this session: {message}",
           readFailed: "Read failed: {message}",
           refreshFailed: "Refresh failed: {message}",
@@ -183,6 +189,12 @@
           countLive: "{count} 个 worker｜实时状态 {time}",
           countCached: "{count} 个 worker｜缓存状态，点刷新读取实时状态",
           cardDegraded: "｜结果卡降级：{list}",
+          channelMessage: "结果消息",
+          channelSuggest: "输入框提示",
+          channelToast: "通知气泡",
+          reasonPERMISSION_DENIED: "未获授权",
+          reasonUNSUPPORTED: "宿主不支持",
+          reasonCONFIRMATION_REQUIRED: "需先确认",
           openFailed: "打不开这个会话：{message}",
           readFailed: "读取失败：{message}",
           refreshFailed: "刷新失败：{message}",
@@ -253,13 +265,33 @@
         return key ? t(key) : String(value || t("statusUnknown"));
       }
 
+      // Which result-card channel the host refused, and why, in the reader's
+      // language: a raw `composer.suggest=UNSUPPORTED` tells no one anything. An
+      // unmapped code keeps its host value so the line stays diagnosable.
+      const CHANNEL_KEYS = {
+        message: "channelMessage",
+        suggest: "channelSuggest",
+        toast: "channelToast",
+      };
+      const REASON_KEYS = {
+        PERMISSION_DENIED: "reasonPERMISSION_DENIED",
+        UNSUPPORTED: "reasonUNSUPPORTED",
+        CONFIRMATION_REQUIRED: "reasonCONFIRMATION_REQUIRED",
+      };
+      function mappedLabel(map, value) {
+        const key = map[value];
+        return key ? t(key) : String(value);
+      }
+
       function render(payload) {
         const workers = Array.isArray(payload?.workers) ? payload.workers : [];
         listEl.replaceChildren();
         emptyEl.hidden = workers.length > 0;
         const degraded = payload?.cardChannels && Object.keys(payload.cardChannels).length
           ? t("cardDegraded", {
-            list: Object.entries(payload.cardChannels).map(([k, v]) => `${k}=${v}`).join(", "),
+            list: Object.entries(payload.cardChannels)
+              .map(([channel, code]) => `${mappedLabel(CHANNEL_KEYS, channel)} (${mappedLabel(REASON_KEYS, code)})`)
+              .join(", "),
           })
           : "";
         const when = payload?.refreshedAt ? new Date(payload.refreshedAt).toLocaleTimeString() : "";
