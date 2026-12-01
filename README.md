@@ -7,7 +7,7 @@
 [![plugin id](https://img.shields.io/badge/plugin%20id-corripo.superagent--orchestrator-blueviolet)](https://plugins.aiuo.net/plugins/corripo.superagent-orchestrator)
 [![PI-Desktop](https://img.shields.io/badge/PI--Desktop-%3E%3D0.14.7-6f42c1)](https://github.com/ProgramerLiang/piD-super-agent)
 
-PI-Desktop 插件 · id `corripo.superagent-orchestrator` · 版本 `0.2.4` · MIT（见 [LICENSE](./LICENSE)）· 需要 PI-Desktop `>= 0.14.7`（含 Session Collaboration 操作）
+PI-Desktop 插件 · id `corripo.superagent-orchestrator` · 版本 `0.2.5` · MIT（见 [LICENSE](./LICENSE)）· 需要 PI-Desktop `>= 0.14.7`（含 Session Collaboration 操作）
 
 ---
 
@@ -430,7 +430,7 @@ cp modes/worker/mode.md       ~/.pi/modes/worker/mode.md
 node --test tests/*.test.mjs     # 125 个测试
 ```
 
-> 别写成 `node --test tests/`：Node 22 会把目录实参当成 CJS 入口去 `require`，
+> 别把目录当测试入口（只写 `tests/` 而不点名的写法）：Node 22 会把目录实参当成 CJS 入口去 `require`，
 > 报 `Cannot find module '<repo>/tests'`，但 TAP 只显示 `# fail 1`，看起来像代码坏了，
 > 实际一条测试都没跑。必须用 glob 点名测试文件。
 > 跑完应看到 `# pass 125` / `# fail 0`。

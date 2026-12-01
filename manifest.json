@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "corripo.superagent-orchestrator",
   "name": "Superagent Orchestrator",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "main": "main.js",
   "author": "Corripo",
   "description": "Spawn worker sessions in an explicit project, watch them, and land every result in one fixed place.",
