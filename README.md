@@ -427,8 +427,13 @@ cp modes/worker/mode.md       ~/.pi/modes/worker/mode.md
 ## 9. 开发与测试
 
 ```bash
-node --test tests/     # 125 个测试
+node --test tests/*.test.mjs     # 125 个测试
 ```
+
+> 别写成 `node --test tests/`：Node 22 会把目录实参当成 CJS 入口去 `require`，
+> 报 `Cannot find module '<repo>/tests'`，但 TAP 只显示 `# fail 1`，看起来像代码坏了，
+> 实际一条测试都没跑。必须用 glob 点名测试文件。
+> 跑完应看到 `# pass 125` / `# fail 0`。
 
 覆盖：消息状态机与撤回重投、worker 上报限流、纯函数卡片/行渲染（含标题去重与 `blocked` 提示行）、`spawnIn` 的参数处理与失败路径（含 mode 绑定、`MODE_NOT_FOUND` 回退、`MODE_NOT_AGENT` / `MODE_NOT_AGENT_SENDER` / `MODE_NOT_AGENT_UNKNOWN` 三分类拒投递）、`bootstrap` 的幂等写文件与 `session/list` 复用/`session/create` 失败路径、事件到 worker 的映射（去重、取消、未结算、畸形、他人交付）、卡片投递降级链（暂时性 vs 永久性拒绝）、`main.js` 在假宿主上的加载/卸载（含历史写入失败）、manifest 动作枚举与代码里的动作清单一致（15 个）。
 打包前用 **PluginCheck** 校验，用 **PluginPack** 出 `.piplug`。
